@@ -34,6 +34,20 @@ func TestUploadCountsProductsAndWaitsForEnoughCapacity(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsOversizedBatchBeforeSending(t *testing.T) {
+	service := &testPartner{limit: 100, period: time.Minute, now: time.Now}
+	dispatcher := client{now: time.Now, wait: wait}
+	batches := [][]product{make([]product, 40), make([]product, 101)}
+
+	err := dispatcher.upload(context.Background(), service, batches, nil)
+	if err == nil || err.Error() != "batch 2 has 101 products; expected between 1 and 100" {
+		t.Fatalf("expected a batch size error, got %v", err)
+	}
+	if service.processCalls != 0 {
+		t.Fatalf("partner received %d calls before validation finished; want 0", service.processCalls)
+	}
+}
+
 func TestWindowWaitsPastOldestRecordIfItDoesNotFreeEnough(t *testing.T) {
 	start := time.Unix(0, 0)
 	quota := rollingWindow{limit: 100, period: time.Minute}
@@ -71,10 +85,11 @@ type arrival struct {
 }
 
 type testPartner struct {
-	limit  int
-	period time.Duration
-	now    func() time.Time
-	calls  []arrival
+	limit        int
+	period       time.Duration
+	now          func() time.Time
+	calls        []arrival
+	processCalls int
 }
 
 func (s *testPartner) limits(context.Context) (int, time.Duration, error) {
@@ -82,6 +97,7 @@ func (s *testPartner) limits(context.Context) (int, time.Duration, error) {
 }
 
 func (s *testPartner) process(_ context.Context, batch []product) error {
+	s.processCalls++
 	now := s.now()
 	count := len(batch)
 	for _, previous := range s.calls {
