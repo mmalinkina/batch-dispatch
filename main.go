@@ -8,16 +8,18 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"time"
 )
 
 func main() {
 	period := flag.Duration("window", 2*time.Second, "rolling quota window for the demo")
+	parallel := flag.Bool("parallel", false, "run two uploaders through the same quota")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	if err := runDemo(ctx, os.Stdout, *period); err != nil {
+	if err := runDemo(ctx, os.Stdout, *period, *parallel); err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stdout, "Upload canceled. No further batches were sent.")
 			return
@@ -27,14 +29,17 @@ func main() {
 	}
 }
 
-func runDemo(ctx context.Context, output io.Writer, period time.Duration) error {
+func runDemo(ctx context.Context, output io.Writer, period time.Duration, parallel bool) error {
 	const limit = 100
 	const total = 250
 	if period <= 0 {
 		return errors.New("window must be positive")
 	}
 	service := &demoPartner{limit: limit, period: period}
-	dispatcher := client{now: time.Now, wait: wait}
+	dispatcher, err := newClient(ctx, service)
+	if err != nil {
+		return err
+	}
 	var batches [][]product
 	sku := 1
 	for _, size := range []int{60, 40, 70, 30, 50} {
@@ -48,14 +53,29 @@ func runDemo(ctx context.Context, output io.Writer, period time.Duration) error 
 
 	start := time.Now()
 	fmt.Fprintf(output, "Importing %d products. Partner limit: %d products in any %s window.\n", total, limit, period)
-	err := dispatcher.upload(ctx, service, batches, func(p progress) {
-		elapsed := time.Since(start).Round(time.Millisecond)
-		if p.waiting > 0 {
-			fmt.Fprintf(output, "%6s  Waiting %s before sending the next %d products.\n", elapsed, p.waiting.Round(time.Millisecond), p.batchSize)
-			return
+	var outputMu sync.Mutex
+	sent := 0
+	report := func(sender string) func(progress) {
+		return func(p progress) {
+			outputMu.Lock()
+			defer outputMu.Unlock()
+			elapsed := time.Since(start).Round(time.Millisecond)
+			if p.waiting > 0 {
+				fmt.Fprintf(output, "%6s  %s waiting %s before sending %d products.\n", elapsed, sender, p.waiting.Round(time.Millisecond), p.batchSize)
+				return
+			}
+			sent += p.batchSize
+			fmt.Fprintf(output, "%6s  %s sent %d products (%d/%d).\n", elapsed, sender, p.batchSize, sent, total)
 		}
-		fmt.Fprintf(output, "%6s  Sent %d products (%d/%d).\n", elapsed, p.batchSize, p.sent, total)
-	})
+	}
+	if parallel {
+		results := make(chan error, 2)
+		go func() { results <- dispatcher.upload(ctx, batches[:2], report("Sender A")) }()
+		go func() { results <- dispatcher.upload(ctx, batches[2:], report("Sender B")) }()
+		err = errors.Join(<-results, <-results)
+	} else {
+		err = dispatcher.upload(ctx, batches, report("Sender"))
+	}
 	if err == nil {
 		fmt.Fprintln(output, "Import complete.")
 	}

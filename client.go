@@ -14,62 +14,90 @@ type partner interface {
 }
 
 type client struct {
-	now  func() time.Time
-	wait func(context.Context, time.Duration) error
+	service partner
+	quota   rollingWindow
+	gate    chan struct{}
+	now     func() time.Time
+	wait    func(context.Context, time.Duration) error
 }
 
 type progress struct {
-	sent      int
 	batchSize int
 	waiting   time.Duration
 }
 
-func (c client) upload(ctx context.Context, service partner, batches [][]product, report func(progress)) error {
+func newClient(ctx context.Context, service partner) (*client, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	limit, period, err := service.limits(ctx)
 	if err != nil {
-		return fmt.Errorf("read partner limits: %w", err)
+		return nil, fmt.Errorf("read partner limits: %w", err)
 	}
 	if limit <= 0 || period <= 0 {
-		return fmt.Errorf("partner returned invalid limits: %d products per %s", limit, period)
+		return nil, fmt.Errorf("partner returned invalid limits: %d products per %s", limit, period)
+	}
+	return &client{
+		service: service,
+		quota:   rollingWindow{limit: limit, period: period},
+		gate:    make(chan struct{}, 1),
+		now:     time.Now,
+		wait:    wait,
+	}, nil
+}
+
+func (c *client) upload(ctx context.Context, batches [][]product, report func(progress)) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	for index, batch := range batches {
-		if len(batch) == 0 || len(batch) > limit {
-			return fmt.Errorf("batch %d has %d products; expected between 1 and %d", index+1, len(batch), limit)
+		if len(batch) == 0 || len(batch) > c.quota.limit {
+			return fmt.Errorf("batch %d has %d products; expected between 1 and %d", index+1, len(batch), c.quota.limit)
 		}
 	}
 
-	quota := rollingWindow{limit: limit, period: period}
-	sent := 0
 	for index, batch := range batches {
 		for {
-			if err := ctx.Err(); err != nil {
-				return err
+			delay, err := c.trySend(ctx, batch)
+			if err != nil {
+				return fmt.Errorf("send batch %d: %w", index+1, err)
 			}
-			delay := quota.delay(c.now(), len(batch))
 			if delay <= 0 {
 				break
 			}
 			if report != nil {
-				report(progress{sent: sent, batchSize: len(batch), waiting: delay})
+				report(progress{batchSize: len(batch), waiting: delay})
 			}
 			if err := c.wait(ctx, delay); err != nil {
 				return err
 			}
 		}
 
-		if err := service.process(ctx, batch); err != nil {
-			return fmt.Errorf("send batch %d: %w", index+1, err)
-		}
-		quota.record(c.now(), len(batch))
-		sent += len(batch)
 		if report != nil {
-			report(progress{sent: sent, batchSize: len(batch)})
+			report(progress{batchSize: len(batch)})
 		}
 	}
 	return nil
+}
+
+func (c *client) trySend(ctx context.Context, batch []product) (time.Duration, error) {
+	select {
+	case c.gate <- struct{}{}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	defer func() { <-c.gate }()
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if delay := c.quota.delay(c.now(), len(batch)); delay > 0 {
+		return delay, nil
+	}
+
+	err := c.service.process(ctx, batch)
+	c.quota.record(c.now(), len(batch))
+	return 0, err
 }
 
 type shipment struct {

@@ -16,11 +16,21 @@ The demo uses a two-second window so you can watch the whole upload in about fou
 
 Set a longer window with `go run . -window=1m`. Press **Ctrl+C** while the client is waiting to cancel the remaining batches.
 
+## Try two senders
+
+```sh
+go run . -parallel
+```
+
+Both senders use the same partner and share its 100-product limit. The terminal shows which sender is waiting and which batch was sent. One sender can use the remaining quota while the other waits for a larger batch. Each sender keeps its own batch order.
+
 ## How the client decides when to send
 
 The client keeps the size and time of each recent batch. When a batch falls outside the window, its size stops counting toward the limit. If the next batch does not fit, the client waits until enough capacity is free for that whole batch. A batch that is larger than the partner's limit is rejected before the upload starts.
 
-The first version uses one sender and keeps the original batch order. It counts a batch in its own window from the time the partner call returns. This is conservative if the partner takes time to reply. The demo partner runs in the same process, and the program stops on the first send error. Limits are tracked for one upload.
+One client owns the quota for one partner. Concurrent uploads share that client. It checks the quota and calls the partner one batch at a time. While an upload waits for capacity, other uploads can check whether their own batches fit.
+
+The client records each attempted batch after the partner call returns. This makes the client conservative when a reply is slow or an error leaves delivery uncertain. The quota lives in one process. The demo partner runs in that process too.
 
 ## Run the tests
 
@@ -28,4 +38,4 @@ The first version uses one sender and keeps the original batch order. It counts 
 go test -race -v ./...
 ```
 
-The tests use a controlled clock to check product counts, the exact window boundary, and cancellation without waiting for a real minute.
+The tests use a controlled clock to check product counts, the exact window boundary, competing uploads, and cancellation without waiting for a real minute.
