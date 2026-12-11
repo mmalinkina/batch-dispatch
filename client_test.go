@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -13,17 +15,16 @@ func TestUploadCountsProductsAndWaitsForEnoughCapacity(t *testing.T) {
 	now := start
 	period := time.Minute
 	service := &testPartner{limit: 100, period: period, now: func() time.Time { return now }}
-	client := client{
-		now: func() time.Time { return now },
-		wait: func(_ context.Context, duration time.Duration) error {
-			now = now.Add(duration)
-			return nil
-		},
+	dispatcher := newTestClient(t, service)
+	dispatcher.now = func() time.Time { return now }
+	dispatcher.wait = func(_ context.Context, duration time.Duration) error {
+		now = now.Add(duration)
+		return nil
 	}
 	batches := [][]product{
 		make([]product, 60), make([]product, 40), make([]product, 70), make([]product, 30), make([]product, 50),
 	}
-	if err := client.upload(context.Background(), service, batches, nil); err != nil {
+	if err := dispatcher.upload(context.Background(), batches, nil); err != nil {
 		t.Fatal(err)
 	}
 	want := []arrival{
@@ -34,12 +35,50 @@ func TestUploadCountsProductsAndWaitsForEnoughCapacity(t *testing.T) {
 	}
 }
 
+func TestConcurrentUploadsSharePartnerQuota(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var elapsed atomic.Int64
+	now := func() time.Time { return time.Unix(0, elapsed.Load()) }
+	service := &testPartner{limit: 100, period: time.Minute, now: now}
+	dispatcher := newTestClient(t, service)
+	dispatcher.now = now
+	dispatcher.wait = func(_ context.Context, delay time.Duration) error {
+		elapsed.Add(int64(delay))
+		return nil
+	}
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			<-start
+			results <- dispatcher.upload(ctx, [][]product{make([]product, 60)}, nil)
+		}()
+	}
+	close(start)
+	for range 2 {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("senders did not finish")
+		}
+	}
+	if len(service.calls) != 2 || service.calls[1].at.Sub(service.calls[0].at) < service.period {
+		t.Fatalf("want two batches separated by the quota window, got %+v", service.calls)
+	}
+}
+
 func TestUploadRejectsOversizedBatchBeforeSending(t *testing.T) {
 	service := &testPartner{limit: 100, period: time.Minute, now: time.Now}
-	dispatcher := client{now: time.Now, wait: wait}
+	dispatcher := newTestClient(t, service)
 	batches := [][]product{make([]product, 40), make([]product, 101)}
 
-	err := dispatcher.upload(context.Background(), service, batches, nil)
+	err := dispatcher.upload(context.Background(), batches, nil)
 	if err == nil || err.Error() != "batch 2 has 101 products; expected between 1 and 100" {
 		t.Fatalf("expected a batch size error, got %v", err)
 	}
@@ -66,17 +105,25 @@ func TestUploadStopsWhileWaiting(t *testing.T) {
 	defer cancel()
 	now := time.Unix(0, 0)
 	service := &testPartner{limit: 10, period: time.Minute, now: func() time.Time { return now }}
-	client := client{
-		now: func() time.Time { return now },
-		wait: func(ctx context.Context, _ time.Duration) error {
-			cancel()
-			return ctx.Err()
-		},
+	dispatcher := newTestClient(t, service)
+	dispatcher.now = func() time.Time { return now }
+	dispatcher.wait = func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
 	}
-	err := client.upload(ctx, service, [][]product{make([]product, 10), make([]product, 1)}, nil)
+	err := dispatcher.upload(ctx, [][]product{make([]product, 10), make([]product, 1)}, nil)
 	if !errors.Is(err, context.Canceled) || len(service.calls) != 1 {
 		t.Fatalf("cancel returned %v with %d calls", err, len(service.calls))
 	}
+}
+
+func newTestClient(t *testing.T, service partner) *client {
+	t.Helper()
+	dispatcher, err := newClient(context.Background(), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dispatcher
 }
 
 type arrival struct {
@@ -85,6 +132,7 @@ type arrival struct {
 }
 
 type testPartner struct {
+	mu           sync.Mutex
 	limit        int
 	period       time.Duration
 	now          func() time.Time
@@ -97,6 +145,8 @@ func (s *testPartner) limits(context.Context) (int, time.Duration, error) {
 }
 
 func (s *testPartner) process(_ context.Context, batch []product) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.processCalls++
 	now := s.now()
 	count := len(batch)
