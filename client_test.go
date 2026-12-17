@@ -185,3 +185,28 @@ func TestNewClientRejectsInvalidPartnerLimits(t *testing.T) {
 		}
 	}
 }
+
+type failedReplyPartner struct {
+	*testPartner
+	err error
+}
+
+func (s failedReplyPartner) process(context.Context, []product) error {
+	return s.err
+}
+
+func TestFailedPartnerReplyStillConsumesQuota(t *testing.T) {
+	now := time.Unix(0, 0)
+	replyError := errors.New("partner reply lost")
+	service := failedReplyPartner{&testPartner{limit: 1, period: time.Minute}, replyError}
+	dispatcher := newTestClient(t, service)
+	dispatcher.now = func() time.Time { return now }
+	batch := []product{{sku: "SKU-1"}}
+
+	if _, err := dispatcher.trySend(context.Background(), batch); !errors.Is(err, replyError) {
+		t.Fatalf("first trySend returned %v, want partner error", err)
+	}
+	if delay, err := dispatcher.trySend(context.Background(), batch); err != nil || delay != time.Minute {
+		t.Fatalf("next trySend = %v, %v; want one-minute delay", delay, err)
+	}
+}
