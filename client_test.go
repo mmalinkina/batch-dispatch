@@ -161,3 +161,16 @@ func (s *testPartner) process(_ context.Context, batch []product) error {
 	s.calls = append(s.calls, arrival{now, len(batch)})
 	return nil
 }
+
+func TestUploadValidatesEveryBatchBeforeSending(t *testing.T) {
+	service := &testPartner{limit: 10, period: time.Minute, now: time.Now}
+	dispatcher := newTestClient(t, service)
+
+	err := dispatcher.upload(context.Background(), [][]product{{{sku: "SKU-1"}}, nil}, nil)
+	if err == nil {
+		t.Fatal("accepted an empty second batch")
+	}
+	if service.processCalls != 0 {
+		t.Fatalf("sent %d batches before rejecting the upload", service.processCalls)
+	}
+}
