@@ -210,3 +210,15 @@ func TestFailedPartnerReplyStillConsumesQuota(t *testing.T) {
 		t.Fatalf("next trySend = %v, %v; want one-minute delay", delay, err)
 	}
 }
+
+func TestCanceledUploadDoesNotSendAvailableBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	service := &testPartner{limit: 10, period: time.Minute, now: time.Now}
+	dispatcher := newTestClient(t, service)
+
+	err := dispatcher.upload(ctx, [][]product{{{sku: "SKU-1"}}}, nil)
+	if !errors.Is(err, context.Canceled) || service.processCalls != 0 {
+		t.Fatalf("canceled upload returned %v with %d partner calls", err, service.processCalls)
+	}
+}
