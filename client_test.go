@@ -161,3 +161,64 @@ func (s *testPartner) process(_ context.Context, batch []product) error {
 	s.calls = append(s.calls, arrival{now, len(batch)})
 	return nil
 }
+
+func TestUploadValidatesEveryBatchBeforeSending(t *testing.T) {
+	service := &testPartner{limit: 10, period: time.Minute, now: time.Now}
+	dispatcher := newTestClient(t, service)
+
+	err := dispatcher.upload(context.Background(), [][]product{{{sku: "SKU-1"}}, nil}, nil)
+	if err == nil {
+		t.Fatal("accepted an empty second batch")
+	}
+	if service.processCalls != 0 {
+		t.Fatalf("sent %d batches before rejecting the upload", service.processCalls)
+	}
+}
+
+func TestNewClientRejectsInvalidPartnerLimits(t *testing.T) {
+	for _, service := range []*testPartner{
+		{limit: 0, period: time.Minute},
+		{limit: 10, period: 0},
+	} {
+		if dispatcher, err := newClient(context.Background(), service); err == nil || dispatcher != nil {
+			t.Fatalf("newClient accepted %d products per %s", service.limit, service.period)
+		}
+	}
+}
+
+type failedReplyPartner struct {
+	*testPartner
+	err error
+}
+
+func (s failedReplyPartner) process(context.Context, []product) error {
+	return s.err
+}
+
+func TestFailedPartnerReplyStillConsumesQuota(t *testing.T) {
+	now := time.Unix(0, 0)
+	replyError := errors.New("partner reply lost")
+	service := failedReplyPartner{&testPartner{limit: 1, period: time.Minute}, replyError}
+	dispatcher := newTestClient(t, service)
+	dispatcher.now = func() time.Time { return now }
+	batch := []product{{sku: "SKU-1"}}
+
+	if _, err := dispatcher.trySend(context.Background(), batch); !errors.Is(err, replyError) {
+		t.Fatalf("first trySend returned %v, want partner error", err)
+	}
+	if delay, err := dispatcher.trySend(context.Background(), batch); err != nil || delay != time.Minute {
+		t.Fatalf("next trySend = %v, %v; want one-minute delay", delay, err)
+	}
+}
+
+func TestCanceledUploadDoesNotSendAvailableBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	service := &testPartner{limit: 10, period: time.Minute, now: time.Now}
+	dispatcher := newTestClient(t, service)
+
+	err := dispatcher.upload(ctx, [][]product{{{sku: "SKU-1"}}}, nil)
+	if !errors.Is(err, context.Canceled) || service.processCalls != 0 {
+		t.Fatalf("canceled upload returned %v with %d partner calls", err, service.processCalls)
+	}
+}

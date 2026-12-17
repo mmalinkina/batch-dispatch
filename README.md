@@ -32,6 +32,11 @@ One client owns the quota for one partner. Concurrent uploads share that client.
 
 The client records each attempted batch after the partner call returns. This makes the client conservative when a reply is slow or an error leaves delivery uncertain. The quota lives in one process. The demo partner runs in that process too.
 
+For example, if the partner accepts a batch of 60 products and its reply is
+lost, the next upload has room for 40 products until the 60-product attempt
+expires. The caller receives the original error and decides how to reconcile
+the batch with the partner.
+
 ## Run the tests
 
 ```sh
