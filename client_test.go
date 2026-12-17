@@ -174,3 +174,14 @@ func TestUploadValidatesEveryBatchBeforeSending(t *testing.T) {
 		t.Fatalf("sent %d batches before rejecting the upload", service.processCalls)
 	}
 }
+
+func TestNewClientRejectsInvalidPartnerLimits(t *testing.T) {
+	for _, service := range []*testPartner{
+		{limit: 0, period: time.Minute},
+		{limit: 10, period: 0},
+	} {
+		if dispatcher, err := newClient(context.Background(), service); err == nil || dispatcher != nil {
+			t.Fatalf("newClient accepted %d products per %s", service.limit, service.period)
+		}
+	}
+}
